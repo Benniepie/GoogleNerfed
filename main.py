@@ -46,7 +46,11 @@ from fastapi.responses import RedirectResponse
 from rio_tiler.io import Reader
 from rio_tiler.mosaic import mosaic_reader
 from rio_tiler.errors import TileOutsideBounds
+import io
+import numpy as np
 import rasterio
+from rasterio.windows import Window
+from pyproj import Transformer
 import requests
 import asyncio
 from cachetools import cached, TTLCache
@@ -276,6 +280,70 @@ def get_latest_sentinel(z: int, x: int, y: int):
     except Exception as e:
         print(f"Mosaic error: {e}")
         return Response(status_code=500, content="Failed to render mosaic")
+
+
+@app.get("/api/sentinel-swir-chip")
+def get_sentinel_swir_chip(lat: float, lon: float, size: int = 64, max_cloud: int = 30):
+    """
+    Returns a 4-band float32 (red, nir, swir16, swir22) chip around (lat, lon)
+    as compressed .npz bytes, reusing stac_cache & custom GDAL. Cacheable by Nginx.
+    """
+    if size < 1 or size > 512:
+        raise HTTPException(status_code=400, detail="size must be between 1 and 512")
+
+    center_lat = round(lat * 2) / 2
+    center_lng = round(lon * 2) / 2
+    features = get_stac_features(center_lat, center_lng, z=12)
+    bands = ("red", "nir", "swir16", "swir22")
+
+    target_item = None
+    for item in features:
+        bbox = item.get("bbox")
+        cloud_cover = item.get("properties", {}).get("eo:cloud_cover")
+        if cloud_cover is not None and cloud_cover > max_cloud:
+            continue
+        if bbox and boxes_intersect((lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01), bbox):
+            if all(b in item.get("assets", {}) for b in bands):
+                target_item = item
+                break
+    if not target_item:
+        raise HTTPException(status_code=404, detail="No clear multi-band Sentinel-2 scene found")
+
+    env_kwargs = {
+        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+        "GDAL_HTTP_MAX_RETRY": 3,
+        "GDAL_HTTP_RETRY_DELAY": 1,
+        "VSI_CACHE": True,
+        "GDAL_INGESTED_BYTES_AT_OPEN": 32768,
+    }
+    stack = []
+    with rasterio.Env(**env_kwargs):
+        for b in bands:
+            href = target_item["assets"][b]["href"]
+            with rasterio.open(href) as src:
+                tf = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
+                x, y = tf.transform(lon, lat)
+                row, col = src.index(x, y)
+                half = size // 2
+                arr = src.read(
+                    1,
+                    window=Window(col - half, row - half, size, size),
+                    boundless=True,
+                    fill_value=0,
+                ).astype(np.float32)
+                stack.append(arr)
+
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        chip=np.stack(stack, axis=0),
+        datetime=target_item.get("properties", {}).get("datetime", ""),
+    )
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 
