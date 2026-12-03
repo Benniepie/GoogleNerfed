@@ -870,7 +870,7 @@ document.body.insertAdjacentHTML('beforeend', modalsHTML);
 
             try {
                 // Ensure backend has: @app.delete("/api/layers/{filename}") route
-                const res = await fetch(`/api/layers/${filename}`, { method: 'DELETE' });
+                const res = await fetch(`/api/layers/${encodeURIComponent(filename)}`, { method: 'DELETE' });
                 if (res.ok || res.status === 404) { // Treat 404 as already gone just in case
                     if (activeLayers[filename]) {
                         map.removeLayer(activeLayers[filename]);

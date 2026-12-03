@@ -29,6 +29,7 @@ from telegram_shared import (
     record_incident_to_history_db,
     save_radar_alert_to_live_cache,
     save_incident_to_live_cache,
+    iter_channel_batches_http,
     fetch_channel_messages_http,
     download_embed_photos_http,
 )
@@ -56,6 +57,9 @@ def resolve_session_path() -> str:
     env_path = os.getenv("TELEGRAM_SESSION_PATH")
     if env_path:
         return env_path
+    data_session = DATA_DIR / "mapping_userbot.session"
+    if data_session.exists():
+        return str(DATA_DIR / "mapping_userbot")
     # Check current directory first, then telegramold/ fallback
     if os.path.exists("mapping_userbot.session"):
         return "mapping_userbot"
@@ -66,15 +70,17 @@ def resolve_session_path() -> str:
 
 SESSION_PATH = resolve_session_path()
 
-if not API_ID or not API_HASH:
-    print("ERROR: TELEGRAM_API_ID or TELEGRAM_API_HASH is missing from environment.")
-    sys.exit(1)
-
 session_file_name = SESSION_PATH if SESSION_PATH.endswith(".session") else f"{SESSION_PATH}.session"
 _session_arg = None if "--http-only" in sys.argv or "--login" in sys.argv else (SESSION_PATH[:-8] if SESSION_PATH.endswith(".session") else SESSION_PATH)
 
-client = TelegramClient(_session_arg, API_ID, API_HASH)
-http_client = httpx.AsyncClient(timeout=12.0)
+if API_ID and API_HASH and "--http-only" not in sys.argv:
+    client = TelegramClient(_session_arg, API_ID, API_HASH)
+    client.flood_sleep_threshold = 300
+else:
+    if not API_ID or not API_HASH:
+        print("WARNING: TELEGRAM_API_ID or TELEGRAM_API_HASH not set; running in HTTP t.me/s/ mode.")
+    client = None
+http_client = httpx.AsyncClient(timeout=15.0)
 
 target_channels: Dict[str, Dict[str, Any]] = {k.lower(): v for k, v in CHANNEL_CONFIGS.items()}
 
@@ -353,7 +359,6 @@ async def process_channel_message(
     return False
 
 
-@client.on(events.NewMessage(incoming=True))
 async def handle_new_message(event):
     """Triggers instantly when any subscribed channel posts a new message."""
     message = event.message
@@ -380,16 +385,36 @@ async def handle_new_message(event):
     )
 
 
+if client is not None:
+    client.add_event_handler(handle_new_message, events.NewMessage(incoming=True))
+
+
+def _write_backfill_progress(status_dict: Dict[str, Any]):
+    try:
+        prog_file = DATA_DIR / "backfill_progress.json"
+        tmp = prog_file.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(status_dict, f, ensure_ascii=False)
+        _safe_replace(tmp, prog_file)
+    except Exception:
+        pass
+
+
 async def backfill_channel_history(
     limit_per_channel: int = 100,
     resolve_geocodes: bool = True,
     use_telethon: bool = True,
+    only_channels: Optional[List[str]] = None,
 ):
     """
     Fetches historical messages from all configured channels to populate:
     - `data/radar_history.db` (longitudinal SQLite database)
     - `data/radar_alerts.json` (any alerts from the last 24h)
     - `data/telegram_incidents.json` (regex-matched strike incidents + photos)
+
+    Note: Because `@radarrussiia` is the primary historical archive channel (before alerts
+    were split across the ~40 regional channels), deep backfills prioritize `@radarrussiia`
+    and scan up to its full history, committing each page/batch incrementally.
     """
     db_path = init_radar_history_db(DATA_DIR)
 
@@ -411,7 +436,7 @@ async def backfill_channel_history(
             print(f"Warning: could not seed existing radar_alerts.json into history DB: {e}")
 
     dialog_by_username = {}
-    if use_telethon and client.is_connected():
+    if use_telethon and client is not None and client.is_connected():
         try:
             dialogs = await client.get_dialogs()
             for d in dialogs:
@@ -423,57 +448,185 @@ async def backfill_channel_history(
             use_telethon = False
 
     total_recorded = 0
+    total_scanned = 0
     now = datetime.now(timezone.utc)
 
-    # Process regex_incident channels (e.g. znua_live) first so strike markers and media are ready immediately
+    # Order: 1) @radarrussiia (main historical archive), 2) @znua_live (strike incidents), 3) regional channels
     ordered_channels = sorted(
         target_channels.items(),
-        key=lambda kv: (0 if kv[1].get("type") == "regex_incident" else 1),
+        key=lambda kv: (0 if kv[0] == "radarrussiia" else (1 if kv[1].get("type") == "regex_incident" else 2)),
     )
+
+    # Optional channel filter for targeted backfills (e.g. --channels radar_omsk)
+    if only_channels:
+        allowed = {c.strip().lower().lstrip("@") for c in only_channels if c.strip()}
+        ordered_channels = [(u, c) for u, c in ordered_channels if u in allowed]
 
     for ch_username, cfg in ordered_channels:
         is_incident_ch = cfg.get("type") == "regex_incident"
-        ch_limit = max(limit_per_channel, 300) if is_incident_ch else limit_per_channel
+        if ch_username == "radarrussiia":
+            # @radarrussiia holds the main historical archive (~64k messages -> 100k+ alert rows)
+            ch_limit = limit_per_channel * 14 if limit_per_channel >= 500 else max(limit_per_channel, 150)
+        elif is_incident_ch:
+            ch_limit = min(max(limit_per_channel, 300), 3000)
+        else:
+            # Allow full regional backfill (e.g. newly added radar_omsk or deep oblast channels)
+            ch_limit = limit_per_channel
+
+        ch_count = 0
+        ch_scanned = 0
         try:
-            msgs = None
-            if use_telethon and client.is_connected():
+            # Compute oldest archived msg_id for ANY channel when doing deep backfill (>300)
+            resume_before_id: Optional[int] = None
+            if ch_limit > 300:
+                try:
+                    rconn = sqlite3.connect(db_path, timeout=30.0)
+                    rcur = rconn.cursor()
+                    prefix = f"{ch_username}/"
+                    rcur.execute(
+                        "SELECT MIN(CAST(REPLACE(msg_id, ?, '') AS INTEGER)) "
+                        "FROM radar_alerts_history WHERE channel = ? AND msg_id LIKE ?",
+                        (prefix, ch_username, f"{prefix}%"),
+                    )
+                    min_row = rcur.fetchone()
+                    rconn.close()
+                    if min_row and min_row[0] and int(min_row[0]) > 50:
+                        resume_before_id = int(min_row[0])
+                except Exception:
+                    resume_before_id = None
+
+            used_telethon_ch = False
+            if use_telethon and client is not None and client.is_connected():
                 entity = dialog_by_username.get(ch_username) or ch_username
                 try:
-                    msgs = await client.get_messages(entity, limit=ch_limit)
+                    batch_buf = []
+                    # 1) Always refresh the newest 40 messages first if resuming deeper history
+                    if resume_before_id is not None:
+                        async for m in client.iter_messages(entity, limit=40):
+                            if m:
+                                batch_buf.append(m)
+                    # 2) Walk backwards from resume_before_id (or newest if first backfill)
+                    iter_kwargs: Dict[str, Any] = {"limit": ch_limit}
+                    if resume_before_id is not None:
+                        iter_kwargs["offset_id"] = resume_before_id
+                    async for m in client.iter_messages(entity, **iter_kwargs):
+                        if not m:
+                            continue
+                        batch_buf.append(m)
+                        if len(batch_buf) >= 100:
+                            conn = sqlite3.connect(db_path, timeout=30.0)
+                            try:
+                                for bm in reversed(batch_buf):
+                                    msg_time = bm.date.replace(tzinfo=timezone.utc) if bm.date.tzinfo is None else bm.date
+                                    is_recent_24h = (now - msg_time).total_seconds() <= 24 * 3600
+                                    should_geocode = resolve_geocodes and (is_recent_24h or is_incident_ch)
+                                    ok = await process_channel_message(
+                                        bm, ch_username, resolve_geocodes=should_geocode,
+                                        download_media=is_incident_ch, db_conn=conn
+                                    )
+                                    if ok:
+                                        ch_count += 1
+                                        total_recorded += 1
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            ch_scanned += len(batch_buf)
+                            total_scanned += len(batch_buf)
+                            batch_buf = []
+                            _write_backfill_progress({
+                                "running": True,
+                                "current_channel": ch_username,
+                                "channel_scanned": ch_scanned,
+                                "channel_limit": ch_limit,
+                                "total_scanned": total_scanned,
+                                "total_recorded": total_recorded,
+                            })
+                    if batch_buf:
+                        conn = sqlite3.connect(db_path, timeout=30.0)
+                        try:
+                            for bm in reversed(batch_buf):
+                                msg_time = bm.date.replace(tzinfo=timezone.utc) if bm.date.tzinfo is None else bm.date
+                                is_recent_24h = (now - msg_time).total_seconds() <= 24 * 3600
+                                should_geocode = resolve_geocodes and (is_recent_24h or is_incident_ch)
+                                ok = await process_channel_message(
+                                    bm, ch_username, resolve_geocodes=should_geocode,
+                                    download_media=is_incident_ch, db_conn=conn
+                                )
+                                if ok:
+                                    ch_count += 1
+                                    total_recorded += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        ch_scanned += len(batch_buf)
+                        total_scanned += len(batch_buf)
+                    used_telethon_ch = True
                 except Exception as te:
-                    print(f"Telethon get_messages failed for @{ch_username} ({te}); using HTTP fallback.")
-            if msgs is None:
-                msgs = await fetch_channel_messages_http(ch_username, ch_limit, http_client)
+                    print(f"Telethon iter_messages failed for @{ch_username} ({te}); using HTTP fallback.")
 
-            ch_count = 0
-            conn = sqlite3.connect(db_path, timeout=30.0)
-            try:
-                for m in reversed(msgs):
-                    if not m:
-                        continue
-                    msg_time = m.date.replace(tzinfo=timezone.utc) if m.date.tzinfo is None else m.date
-                    is_recent_24h = (now - msg_time).total_seconds() <= 24 * 3600
-                    # Only hit Nominatim during backfill for 24h live alerts or strike incidents
-                    # (or if already cached in geocode_cache.json)
-                    should_geocode = resolve_geocodes and (is_recent_24h or is_incident_ch)
-                    should_download_media = is_incident_ch
-                    ok = await process_channel_message(
-                        m,
-                        ch_username,
-                        resolve_geocodes=should_geocode,
-                        download_media=should_download_media,
-                        db_conn=conn,
-                    )
-                    if ok:
-                        ch_count += 1
-                        total_recorded += 1
-                conn.commit()
-            finally:
-                conn.close()
-            print(f"Backfilled {ch_count} alerts/incidents from @{ch_username} (scanned {len(msgs)} messages)")
+            if not used_telethon_ch:
+                # Always grab the newest page first so 24h live alerts are up to date
+                if resume_before_id is not None:
+                    async for page_msgs in iter_channel_batches_http(ch_username, 40, http_client, start_before_id=None):
+                        conn = sqlite3.connect(db_path, timeout=30.0)
+                        try:
+                            for m in reversed(page_msgs):
+                                msg_time = m.date.replace(tzinfo=timezone.utc) if m.date.tzinfo is None else m.date
+                                is_recent_24h = (now - msg_time).total_seconds() <= 24 * 3600
+                                should_geocode = resolve_geocodes and (is_recent_24h or is_incident_ch)
+                                ok = await process_channel_message(
+                                    m, ch_username, resolve_geocodes=should_geocode,
+                                    download_media=is_incident_ch, db_conn=conn
+                                )
+                                if ok:
+                                    ch_count += 1
+                                    total_recorded += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        ch_scanned += len(page_msgs)
+                        total_scanned += len(page_msgs)
+
+                async for page_msgs in iter_channel_batches_http(
+                    ch_username, ch_limit, http_client, start_before_id=resume_before_id
+                ):
+                    conn = sqlite3.connect(db_path, timeout=30.0)
+                    try:
+                        for m in reversed(page_msgs):
+                            msg_time = m.date.replace(tzinfo=timezone.utc) if m.date.tzinfo is None else m.date
+                            is_recent_24h = (now - msg_time).total_seconds() <= 24 * 3600
+                            should_geocode = resolve_geocodes and (is_recent_24h or is_incident_ch)
+                            ok = await process_channel_message(
+                                m, ch_username, resolve_geocodes=should_geocode,
+                                download_media=is_incident_ch, db_conn=conn
+                            )
+                            if ok:
+                                ch_count += 1
+                                total_recorded += 1
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    ch_scanned += len(page_msgs)
+                    total_scanned += len(page_msgs)
+                    _write_backfill_progress({
+                        "running": True,
+                        "current_channel": ch_username,
+                        "channel_scanned": ch_scanned,
+                        "channel_limit": ch_limit,
+                        "total_scanned": total_scanned,
+                        "total_recorded": total_recorded,
+                    })
+
+            print(f"Backfilled {ch_count} alerts/incidents from @{ch_username} (scanned {ch_scanned} messages)")
         except Exception as e:
             print(f"Warning: Failed to backfill @{ch_username}: {e}")
 
+    _write_backfill_progress({
+        "running": False,
+        "current_channel": "done",
+        "total_scanned": total_scanned,
+        "total_recorded": total_recorded,
+    })
     print(f"Backfill complete! Total alerts/incidents processed: {total_recorded}")
 
 
@@ -547,6 +700,12 @@ async def main():
         action="store_true",
         help="Use HTTP t.me/s/ scraping without touching the Telethon .session file",
     )
+    parser.add_argument(
+        "--channels",
+        type=str,
+        default="",
+        help="Comma-separated list of channel usernames to backfill (empty = all configured channels)",
+    )
     args = parser.parse_args()
 
     print("Starting Telegram Radar & Incident Userbot...")
@@ -559,7 +718,7 @@ async def main():
         return
 
     telethon_ok = False
-    if not args.http_only and os.path.exists(session_file_name):
+    if client is not None and not args.http_only and os.path.exists(session_file_name):
         try:
             await client.connect()
             if await client.is_user_authorized():
@@ -592,16 +751,18 @@ async def main():
         )
 
     if args.backfill > 0:
+        only_channels = [c.strip().lower().lstrip("@") for c in args.channels.split(",") if c.strip()]
         print(f"Running startup backfill ({args.backfill} messages per channel, telethon={telethon_ok})...")
         await backfill_channel_history(
             limit_per_channel=args.backfill,
             resolve_geocodes=not args.no_geocode,
             use_telethon=telethon_ok,
+            only_channels=only_channels or None,
         )
 
     if args.backfill_only:
         await http_client.aclose()
-        if client.is_connected():
+        if client is not None and client.is_connected():
             await client.disconnect()
         return
 

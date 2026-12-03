@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -75,6 +76,20 @@ SUMMARY_SKIP_PHRASES = [
     "Реклама",
     "Учения",
     "ВСУ сбросили",
+    # --- Added from 201k DB EDA (Telegram cross-promo & clickbait ads) ---
+    "Россию ждет ограничение от интернета",
+    "Мобильная связь и приложения и мессенджеры перестанут работать",
+    "Недавняя поставка Европейских дронов",
+    "В связи с участившимися налетами БПЛА введен режим повышенной готовности",
+    "Города России все чаще отражают атаки беспилотников, аэропорты закрывают",
+    "Опасность атак беспилотников в России усиливается",
+    "осведомительные каналы для предупреждения граждан",
+    "Обязательно подпишись",
+    "количество жертв исчисляется СОТНЯМИ",
+    "Перейти на канал своего региона",
+    "включить звуковое оповещение",
+    "Сейчас как никогда важно следить за",
+    "Подписывайтесь:",
 ]
 
 LINE_BOILERPLATE_KEYWORDS = [
@@ -101,6 +116,9 @@ LINE_BOILERPLATE_KEYWORDS = [
     "@rada_",
     "@Kubanoperativ",
     "@stavropol_radar",
+    "Всем тихой ночи",
+    "Причастным скучного дежурства",
+    "скучного дежурства",
 ]
 
 NON_LOCATION_PHRASES = {
@@ -117,6 +135,7 @@ NON_LOCATION_PHRASES = {
     "уйти от окон",
     "укрытие",
     "в укрытие",
+    "повторно",
 }
 
 
@@ -214,6 +233,7 @@ def parse_telegram_message(
                         loc_clean,
                         flags=re.IGNORECASE,
                     ).strip()
+                    loc_clean = re.sub(r"^повторно[\s,:-]*", "", loc_clean, flags=re.IGNORECASE).strip()
                     if not loc_clean or loc_clean.lower() in NON_LOCATION_PHRASES:
                         continue
                     # Ignore trajectory descriptions like "От Ельня до Дугино" or "От Белый-Ржев далее Торжок-Тверь"
@@ -279,6 +299,8 @@ def parse_telegram_message(
         "отбой ракетной опасности": "Missile Danger Over",
         "фиксации группы бпла": "UAV Group Detected",
         "фиксация группы бпла": "UAV Group Detected",
+        "фиксации групп бпла": "UAV Group Detected",
+        "фиксация групп бпла": "UAV Group Detected",
         "фиксации бпла": "UAV Detected",
         "фиксация бпла": "UAV Detected",
         "продолжается работа пво по бпла": "Air Defense Active (UAV)",
@@ -782,45 +804,116 @@ def parse_tme_s_html(raw_html: str) -> List[SimpleHTTPMessage]:
     return results
 
 
+async def iter_channel_batches_http(
+    channel_username: str,
+    limit: int,
+    http_client: httpx.AsyncClient,
+    start_before_id: Optional[int] = None,
+):
+    """
+    Async generator that yields pages of SimpleHTTPMessage (newest-first per page)
+    from https://t.me/s/<channel>?before=<id>, with automatic retry/backoff on 302 rate-limit
+    redirects and gap-stepping across deleted message ranges.
+    """
+    seen_ids: Set[int] = set()
+    before_id: Optional[int] = start_before_id
+    total_yielded = 0
+    max_pages = max(1, (limit + 14) // 15) + 50
+    empty_gap_steps = 0
+    pace_delay = 0.18 if limit > 100 else 0.0
+
+    for page_idx in range(max_pages):
+        if total_yielded >= limit:
+            break
+
+        url = f"https://t.me/s/{channel_username}"
+        if before_id is not None:
+            url += f"?before={before_id}"
+
+        batch: List[SimpleHTTPMessage] = []
+        fetch_ok = False
+        for retry in range(4):
+            try:
+                resp = await http_client.get(
+                    url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                        "Accept-Language": "ru,en;q=0.9",
+                    },
+                    follow_redirects=False,
+                )
+                # Telegram rate-limits t.me/s/ by returning 302 Location: https://t.me/<channel>
+                if resp.status_code in (301, 302, 303, 307, 308, 429, 500, 502, 503, 504):
+                    loc = resp.headers.get("Location", "")
+                    # If channel does not support web preview at all (first page redirects), stop
+                    if page_idx == 0 and retry >= 1 and "/s/" not in loc:
+                        break
+                    await asyncio.sleep(2.5 * (retry + 1))
+                    continue
+                if resp.status_code != 200:
+                    break
+                fetch_ok = True
+                batch = parse_tme_s_html(resp.text)
+                break
+            except Exception:
+                await asyncio.sleep(2.0 * (retry + 1))
+
+        if not fetch_ok:
+            break
+
+        if not batch:
+            # If we are deep in a channel and hit a block of deleted messages (e.g. deleted ads),
+            # step before_id back by 25 IDs up to 8 times before assuming start of channel.
+            if before_id is not None and before_id > 25 and empty_gap_steps < 8:
+                before_id = max(1, before_id - 25)
+                empty_gap_steps += 1
+                if pace_delay:
+                    await asyncio.sleep(pace_delay)
+                continue
+            break
+
+        empty_gap_steps = 0
+        new_msgs: List[SimpleHTTPMessage] = []
+        for m in batch:
+            if m.id not in seen_ids:
+                seen_ids.add(m.id)
+                new_msgs.append(m)
+
+        if not new_msgs:
+            if before_id is not None and before_id > 25 and empty_gap_steps < 8:
+                before_id = max(1, before_id - 25)
+                empty_gap_steps += 1
+                continue
+            break
+
+        new_msgs.sort(key=lambda x: x.id, reverse=True)
+        min_id = min(m.id for m in new_msgs)
+
+        remaining = limit - total_yielded
+        to_yield = new_msgs[:remaining]
+        total_yielded += len(to_yield)
+        yield to_yield
+
+        if min_id <= 1 or total_yielded >= limit:
+            break
+        before_id = min_id
+        if pace_delay:
+            await asyncio.sleep(pace_delay)
+
+
 async def fetch_channel_messages_http(
     channel_username: str,
     limit: int,
     http_client: httpx.AsyncClient,
 ) -> List[SimpleHTTPMessage]:
     """Fetches up to `limit` historical messages from https://t.me/s/<channel> using ?before= pagination."""
-    collected: Dict[int, SimpleHTTPMessage] = {}
-    before_id: Optional[int] = None
-    max_pages = max(1, (limit + 19) // 20)
-
-    for _ in range(max_pages):
-        url = f"https://t.me/s/{channel_username}"
-        if before_id is not None:
-            url += f"?before={before_id}"
-        try:
-            resp = await http_client.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                follow_redirects=True,
-            )
-            if resp.status_code != 200:
-                break
-            batch = parse_tme_s_html(resp.text)
-            if not batch:
-                break
-            new_ids = []
-            for m in batch:
-                if m.id not in collected:
-                    collected[m.id] = m
-                    new_ids.append(m.id)
-            if not new_ids or len(collected) >= limit:
-                break
-            before_id = min(new_ids)
-        except Exception:
+    collected: List[SimpleHTTPMessage] = []
+    async for page_msgs in iter_channel_batches_http(channel_username, limit, http_client):
+        collected.extend(page_msgs)
+        if len(collected) >= limit:
             break
-
-    # Return newest-first (matching Telethon client.get_messages order) up to limit
-    sorted_msgs = sorted(collected.values(), key=lambda x: x.id, reverse=True)
-    return sorted_msgs[:limit]
+    collected.sort(key=lambda x: x.id, reverse=True)
+    return collected[:limit]
 
 
 async def download_embed_photos_http(

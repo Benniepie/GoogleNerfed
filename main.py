@@ -46,7 +46,11 @@ from fastapi.responses import RedirectResponse
 from rio_tiler.io import Reader
 from rio_tiler.mosaic import mosaic_reader
 from rio_tiler.errors import TileOutsideBounds
+import io
+import numpy as np
 import rasterio
+from rasterio.windows import Window
+from pyproj import Transformer
 import requests
 import asyncio
 from cachetools import cached, TTLCache
@@ -276,6 +280,70 @@ def get_latest_sentinel(z: int, x: int, y: int):
     except Exception as e:
         print(f"Mosaic error: {e}")
         return Response(status_code=500, content="Failed to render mosaic")
+
+
+@app.get("/api/sentinel-swir-chip")
+def get_sentinel_swir_chip(lat: float, lon: float, size: int = 64, max_cloud: int = 30):
+    """
+    Returns a 4-band float32 (red, nir, swir16, swir22) chip around (lat, lon)
+    as compressed .npz bytes, reusing stac_cache & custom GDAL. Cacheable by Nginx.
+    """
+    if size < 1 or size > 512:
+        raise HTTPException(status_code=400, detail="size must be between 1 and 512")
+
+    center_lat = round(lat * 2) / 2
+    center_lng = round(lon * 2) / 2
+    features = get_stac_features(center_lat, center_lng, z=12)
+    bands = ("red", "nir", "swir16", "swir22")
+
+    target_item = None
+    for item in features:
+        bbox = item.get("bbox")
+        cloud_cover = item.get("properties", {}).get("eo:cloud_cover")
+        if cloud_cover is not None and cloud_cover > max_cloud:
+            continue
+        if bbox and boxes_intersect((lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01), bbox):
+            if all(b in item.get("assets", {}) for b in bands):
+                target_item = item
+                break
+    if not target_item:
+        raise HTTPException(status_code=404, detail="No clear multi-band Sentinel-2 scene found")
+
+    env_kwargs = {
+        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+        "GDAL_HTTP_MAX_RETRY": 3,
+        "GDAL_HTTP_RETRY_DELAY": 1,
+        "VSI_CACHE": True,
+        "GDAL_INGESTED_BYTES_AT_OPEN": 32768,
+    }
+    stack = []
+    with rasterio.Env(**env_kwargs):
+        for b in bands:
+            href = target_item["assets"][b]["href"]
+            with rasterio.open(href) as src:
+                tf = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
+                x, y = tf.transform(lon, lat)
+                row, col = src.index(x, y)
+                half = size // 2
+                arr = src.read(
+                    1,
+                    window=Window(col - half, row - half, size, size),
+                    boundless=True,
+                    fill_value=0,
+                ).astype(np.float32)
+                stack.append(arr)
+
+    buf = io.BytesIO()
+    np.savez_compressed(
+        buf,
+        chip=np.stack(stack, axis=0),
+        datetime=target_item.get("properties", {}).get("datetime", ""),
+    )
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 
@@ -1068,13 +1136,21 @@ def process_updates(
 @app.delete("/api/layers/{filename}", dependencies=[Depends(verify_admin)])
 async def delete_layer(filename: str):
     """Safeguards the file by renaming it with a .deleted extension."""
-    safe_filename = secure_filename(filename)
-    file_path = DATA_DIR / safe_filename
-    if file_path.exists() and file_path.is_file():
-        # Rename instead of permanent deletion
-        file_path.rename(file_path.with_suffix('.kml.deleted'))
-        return {"message": "Layer archived"}
-    return {"error": "File not found"}
+    # Prevent path traversal without mangling spaces in front-line KML filenames (e.g. 'AP Map 20 03.kml')
+    if not filename or "/" in filename or "\\" in filename or "\x00" in filename or filename in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid layer filename")
+
+    data_root = DATA_DIR.resolve()
+    file_path = (DATA_DIR / filename).resolve()
+    if file_path.parent != data_root:
+        raise HTTPException(status_code=400, detail="Invalid layer path")
+
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    deleted_path = file_path.with_name(f"{file_path.name}.deleted")
+    os.replace(file_path, deleted_path)
+    return {"message": "Layer archived", "archived_as": deleted_path.name}
 
 # Serve the data directory so the frontend can fetch the KML files
 app.mount("/data", StaticFiles(directory=str(DATA_DIR)), name="data")
@@ -1328,11 +1404,12 @@ async def admin_geocode_override(override: GeocodeOverride):
             lon_val = float(geo_entry["lon"]) if "lon" in geo_entry else None
             db_path = init_radar_history_db(DATA_DIR)
             conn = sqlite3.connect(db_path, timeout=30.0)
+            conn.create_function("PYLOWER", 1, lambda s: s.lower().strip() if s else "")
             conn.execute(
                 """
                 UPDATE radar_alerts_history
                 SET resolved_name = ?, osm_id = ?, osm_type = ?, lat = COALESCE(?, lat), lon = COALESCE(?, lon)
-                WHERE LOWER(nominatim_query) = LOWER(?)
+                WHERE PYLOWER(nominatim_query) = PYLOWER(?)
                 """,
                 (res_name, osm_id_val, osm_type_val, lat_val, lon_val, actual_key),
             )

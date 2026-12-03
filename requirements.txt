@@ -17,3 +17,4 @@ websockets==12.0
 playwright
 telethon
 python-dotenv
+qrcode
