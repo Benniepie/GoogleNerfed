@@ -1328,11 +1328,12 @@ async def admin_geocode_override(override: GeocodeOverride):
             lon_val = float(geo_entry["lon"]) if "lon" in geo_entry else None
             db_path = init_radar_history_db(DATA_DIR)
             conn = sqlite3.connect(db_path, timeout=30.0)
+            conn.create_function("PYLOWER", 1, lambda s: s.lower().strip() if s else "")
             conn.execute(
                 """
                 UPDATE radar_alerts_history
                 SET resolved_name = ?, osm_id = ?, osm_type = ?, lat = COALESCE(?, lat), lon = COALESCE(?, lon)
-                WHERE LOWER(nominatim_query) = LOWER(?)
+                WHERE PYLOWER(nominatim_query) = PYLOWER(?)
                 """,
                 (res_name, osm_id_val, osm_type_val, lat_val, lon_val, actual_key),
             )

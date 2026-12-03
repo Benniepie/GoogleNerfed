@@ -75,6 +75,7 @@ _session_arg = None if "--http-only" in sys.argv or "--login" in sys.argv else (
 
 if API_ID and API_HASH and "--http-only" not in sys.argv:
     client = TelegramClient(_session_arg, API_ID, API_HASH)
+    client.flood_sleep_threshold = 300
 else:
     if not API_ID or not API_HASH:
         print("WARNING: TELEGRAM_API_ID or TELEGRAM_API_HASH not set; running in HTTP t.me/s/ mode.")
@@ -403,6 +404,7 @@ async def backfill_channel_history(
     limit_per_channel: int = 100,
     resolve_geocodes: bool = True,
     use_telethon: bool = True,
+    only_channels: Optional[List[str]] = None,
 ):
     """
     Fetches historical messages from all configured channels to populate:
@@ -455,6 +457,11 @@ async def backfill_channel_history(
         key=lambda kv: (0 if kv[0] == "radarrussiia" else (1 if kv[1].get("type") == "regex_incident" else 2)),
     )
 
+    # Optional channel filter for targeted backfills (e.g. --channels radar_omsk)
+    if only_channels:
+        allowed = {c.strip().lower().lstrip("@") for c in only_channels if c.strip()}
+        ordered_channels = [(u, c) for u, c in ordered_channels if u in allowed]
+
     for ch_username, cfg in ordered_channels:
         is_incident_ch = cfg.get("type") == "regex_incident"
         if ch_username == "radarrussiia":
@@ -463,21 +470,23 @@ async def backfill_channel_history(
         elif is_incident_ch:
             ch_limit = min(max(limit_per_channel, 300), 3000)
         else:
-            # Regional channels were created recently when @radarrussiia split up
-            ch_limit = min(limit_per_channel, 400)
+            # Allow full regional backfill (e.g. newly added radar_omsk or deep oblast channels)
+            ch_limit = limit_per_channel
 
         ch_count = 0
         ch_scanned = 0
         try:
-            # Determine if we can resume deep backfill on @radarrussiia from the oldest archived message ID
+            # Compute oldest archived msg_id for ANY channel when doing deep backfill (>300)
             resume_before_id: Optional[int] = None
-            if ch_username == "radarrussiia" and ch_limit > 300:
+            if ch_limit > 300:
                 try:
                     rconn = sqlite3.connect(db_path, timeout=30.0)
                     rcur = rconn.cursor()
+                    prefix = f"{ch_username}/"
                     rcur.execute(
-                        "SELECT MIN(CAST(REPLACE(msg_id, 'radarrussiia/', '') AS INTEGER)) "
-                        "FROM radar_alerts_history WHERE channel = 'radarrussiia' AND msg_id LIKE 'radarrussiia/%'"
+                        "SELECT MIN(CAST(REPLACE(msg_id, ?, '') AS INTEGER)) "
+                        "FROM radar_alerts_history WHERE channel = ? AND msg_id LIKE ?",
+                        (prefix, ch_username, f"{prefix}%"),
                     )
                     min_row = rcur.fetchone()
                     rconn.close()
@@ -491,7 +500,16 @@ async def backfill_channel_history(
                 entity = dialog_by_username.get(ch_username) or ch_username
                 try:
                     batch_buf = []
-                    async for m in client.iter_messages(entity, limit=ch_limit):
+                    # 1) Always refresh the newest 40 messages first if resuming deeper history
+                    if resume_before_id is not None:
+                        async for m in client.iter_messages(entity, limit=40):
+                            if m:
+                                batch_buf.append(m)
+                    # 2) Walk backwards from resume_before_id (or newest if first backfill)
+                    iter_kwargs: Dict[str, Any] = {"limit": ch_limit}
+                    if resume_before_id is not None:
+                        iter_kwargs["offset_id"] = resume_before_id
+                    async for m in client.iter_messages(entity, **iter_kwargs):
                         if not m:
                             continue
                         batch_buf.append(m)
@@ -682,6 +700,12 @@ async def main():
         action="store_true",
         help="Use HTTP t.me/s/ scraping without touching the Telethon .session file",
     )
+    parser.add_argument(
+        "--channels",
+        type=str,
+        default="",
+        help="Comma-separated list of channel usernames to backfill (empty = all configured channels)",
+    )
     args = parser.parse_args()
 
     print("Starting Telegram Radar & Incident Userbot...")
@@ -727,11 +751,13 @@ async def main():
         )
 
     if args.backfill > 0:
+        only_channels = [c.strip().lower().lstrip("@") for c in args.channels.split(",") if c.strip()]
         print(f"Running startup backfill ({args.backfill} messages per channel, telethon={telethon_ok})...")
         await backfill_channel_history(
             limit_per_channel=args.backfill,
             resolve_geocodes=not args.no_geocode,
             use_telethon=telethon_ok,
+            only_channels=only_channels or None,
         )
 
     if args.backfill_only:
