@@ -76,6 +76,20 @@ SUMMARY_SKIP_PHRASES = [
     "Реклама",
     "Учения",
     "ВСУ сбросили",
+    # --- Added from 201k DB EDA (Telegram cross-promo & clickbait ads) ---
+    "Россию ждет ограничение от интернета",
+    "Мобильная связь и приложения и мессенджеры перестанут работать",
+    "Недавняя поставка Европейских дронов",
+    "В связи с участившимися налетами БПЛА введен режим повышенной готовности",
+    "Города России все чаще отражают атаки беспилотников, аэропорты закрывают",
+    "Опасность атак беспилотников в России усиливается",
+    "осведомительные каналы для предупреждения граждан",
+    "Обязательно подпишись",
+    "количество жертв исчисляется СОТНЯМИ",
+    "Перейти на канал своего региона",
+    "включить звуковое оповещение",
+    "Сейчас как никогда важно следить за",
+    "Подписывайтесь:",
 ]
 
 LINE_BOILERPLATE_KEYWORDS = [
@@ -102,6 +116,9 @@ LINE_BOILERPLATE_KEYWORDS = [
     "@rada_",
     "@Kubanoperativ",
     "@stavropol_radar",
+    "Всем тихой ночи",
+    "Причастным скучного дежурства",
+    "скучного дежурства",
 ]
 
 NON_LOCATION_PHRASES = {
@@ -118,6 +135,7 @@ NON_LOCATION_PHRASES = {
     "уйти от окон",
     "укрытие",
     "в укрытие",
+    "повторно",
 }
 
 
@@ -215,6 +233,7 @@ def parse_telegram_message(
                         loc_clean,
                         flags=re.IGNORECASE,
                     ).strip()
+                    loc_clean = re.sub(r"^повторно[\s,:-]*", "", loc_clean, flags=re.IGNORECASE).strip()
                     if not loc_clean or loc_clean.lower() in NON_LOCATION_PHRASES:
                         continue
                     # Ignore trajectory descriptions like "От Ельня до Дугино" or "От Белый-Ржев далее Торжок-Тверь"
@@ -280,6 +299,8 @@ def parse_telegram_message(
         "отбой ракетной опасности": "Missile Danger Over",
         "фиксации группы бпла": "UAV Group Detected",
         "фиксация группы бпла": "UAV Group Detected",
+        "фиксации групп бпла": "UAV Group Detected",
+        "фиксация групп бпла": "UAV Group Detected",
         "фиксации бпла": "UAV Detected",
         "фиксация бпла": "UAV Detected",
         "продолжается работа пво по бпла": "Air Defense Active (UAV)",

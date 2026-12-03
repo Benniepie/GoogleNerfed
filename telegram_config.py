@@ -221,6 +221,31 @@ RADAR_CHANNELS: Dict[str, Dict[str, Any]] = {
         "label": "Псковская область",
         "default_context": "Псковская область",
     },
+    "radar_ivanovo": {
+        "type": "radar_alert",
+        "label": "Иваново и область",
+        "default_context": "Ивановская область",
+    },
+    "radar_yaroslavl": {
+        "type": "radar_alert",
+        "label": "Ярославль и область",
+        "default_context": "Ярославская область",
+    },
+    "radar_dagestann": {
+        "type": "radar_alert",
+        "label": "Республика Дагестан",
+        "default_context": "Республика Дагестан",
+    },
+    "radar_adygea": {
+        "type": "radar_alert",
+        "label": "Радар Адыгея",
+        "default_context": "Республика Адыгея",
+    },
+    "radar_omsk": {
+        "type": "radar_alert",
+        "label": "Омск и область",
+        "default_context": "Омская область",
+    },
 }
 
 INCIDENT_CHANNELS: Dict[str, Dict[str, Any]] = {
