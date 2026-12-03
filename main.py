@@ -1068,13 +1068,21 @@ def process_updates(
 @app.delete("/api/layers/{filename}", dependencies=[Depends(verify_admin)])
 async def delete_layer(filename: str):
     """Safeguards the file by renaming it with a .deleted extension."""
-    safe_filename = secure_filename(filename)
-    file_path = DATA_DIR / safe_filename
-    if file_path.exists() and file_path.is_file():
-        # Rename instead of permanent deletion
-        file_path.rename(file_path.with_suffix('.kml.deleted'))
-        return {"message": "Layer archived"}
-    return {"error": "File not found"}
+    # Prevent path traversal without mangling spaces in front-line KML filenames (e.g. 'AP Map 20 03.kml')
+    if not filename or "/" in filename or "\\" in filename or "\x00" in filename or filename in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid layer filename")
+
+    data_root = DATA_DIR.resolve()
+    file_path = (DATA_DIR / filename).resolve()
+    if file_path.parent != data_root:
+        raise HTTPException(status_code=400, detail="Invalid layer path")
+
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    deleted_path = file_path.with_name(f"{file_path.name}.deleted")
+    os.replace(file_path, deleted_path)
+    return {"message": "Layer archived", "archived_as": deleted_path.name}
 
 # Serve the data directory so the frontend can fetch the KML files
 app.mount("/data", StaticFiles(directory=str(DATA_DIR)), name="data")
