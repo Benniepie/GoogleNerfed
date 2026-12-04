@@ -241,7 +241,7 @@ RADAR_CHANNELS: Dict[str, Dict[str, Any]] = {
         "label": "Радар Адыгея",
         "default_context": "Республика Адыгея",
     },
-    "radar_omsk": {
+    "radar_omskkk": {
         "type": "radar_alert",
         "label": "Омск и область",
         "default_context": "Омская область",
