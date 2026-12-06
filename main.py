@@ -47,11 +47,13 @@ from rio_tiler.io import Reader
 from rio_tiler.mosaic import mosaic_reader
 from rio_tiler.errors import TileOutsideBounds
 import io
+import threading
 import numpy as np
 import rasterio
 from rasterio.enums import Resampling
 from rasterio.windows import from_bounds as window_from_bounds
 from pyproj import Transformer
+from shapely.geometry import Point, box as shapely_box, shape as shapely_shape
 import requests
 import asyncio
 from cachetools import cached, TTLCache
@@ -69,7 +71,8 @@ def secure_filename(filename: str) -> str:
         return "unnamed"
     return basename.replace(" ", "_")
 
-stac_cache = TTLCache(maxsize=100, ttl=300)
+stac_cache = TTLCache(maxsize=256, ttl=300)
+stac_cache_lock = threading.Lock()
 
 app = FastAPI()
 
@@ -184,27 +187,62 @@ def boxes_intersect(tile_bounds, item_bbox):
     i_west, i_south, i_east, i_north = item_bbox
     return not (t_east < i_west or t_west > i_east or t_north < i_south or t_south > i_north)
 
-@cached(cache=stac_cache)
-def get_stac_features(lat: float, lng: float, z: float):
-    """Fetches the 5 latest AWS COG URLs for a 50km area, cached for speed."""
+def item_intersects_bounds(bounds, item) -> bool:
+    """Checks if a STAC item's actual footprint polygon (or bbox fallback) intersects (west, south, east, north)."""
+    item_bbox = item.get("bbox")
+    if not item_bbox or not boxes_intersect(bounds, item_bbox):
+        return False
+    geom = item.get("geometry")
+    if geom:
+        try:
+            return shapely_shape(geom).intersects(shapely_box(*bounds))
+        except Exception:
+            pass
+    return True
+
+
+def item_contains_point(lon: float, lat: float, item) -> bool:
+    """Checks if a STAC item's actual footprint polygon (or bbox fallback) covers (lon, lat)."""
+    item_bbox = item.get("bbox")
+    if not item_bbox or not boxes_intersect((lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01), item_bbox):
+        return False
+    geom = item.get("geometry")
+    if geom:
+        try:
+            return shapely_shape(geom).intersects(Point(lon, lat))
+        except Exception:
+            pass
+    return True
+
+
+@cached(cache=stac_cache, lock=stac_cache_lock)
+def _fetch_stac_features_cached(lat: float, lng: float, z: float, max_cloud: int = 20):
+    """Fetches latest Sentinel-2 L2A STAC items; raises on network/HTTP error so failures are never cached."""
     stac_url = "https://earth-search.aws.element84.com/v1/search"
-    
+
     # Create a bounding box roughly 100km wide around the center
     bbox = [lng - 0.5, lat - 0.5, lng + 0.5, lat + 0.5]
     search_limit = 40 if z <= 12 else 20
     payload = {
         "bbox": bbox,
         "collections": ["sentinel-2-l2a"],
-        "query": {"eo:cloud_cover": {"lt": 20}},
+        "query": {"eo:cloud_cover": {"lte": max_cloud}},
         "sortby": [{"field": "properties.datetime", "direction": "desc"}],
-        "limit": search_limit
+        "limit": search_limit,
     }
-    
-    response = requests.post(stac_url, json=payload)
-    if response.status_code != 200:
-        logger.error("STAC API failed to respond")
+
+    response = requests.post(stac_url, json=payload, timeout=15)
+    response.raise_for_status()
+    return response.json().get("features", [])
+
+
+def get_stac_features(lat: float, lng: float, z: float, max_cloud: int = 20):
+    """Thread-safe, timeout-protected cached STAC search shared by tile, metadata, and SWIR chip endpoints."""
+    try:
+        return _fetch_stac_features_cached(lat, lng, z, max_cloud)
+    except Exception as e:
+        logger.error(f"STAC API failed to respond: {e}")
         return []
-    return response.json().get("features", [])    
     
 @app.get("/api/sentinel-metadata")
 def get_sentinel_metadata(lat: float, lng: float, z: float):
@@ -226,6 +264,7 @@ def read_single_tile(url: str, x: int, y: int, z: int):
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "GDAL_HTTP_MAX_RETRY": 3,
         "GDAL_HTTP_RETRY_DELAY": 1,
+        "GDAL_HTTP_TIMEOUT": 30,
         "VSI_CACHE": True,
         "GDAL_INGESTED_BYTES_AT_OPEN": 32768
     }
@@ -250,10 +289,10 @@ def get_latest_sentinel(z: int, x: int, y: int):
     features = get_stac_features(center_lat, center_lng, z)
     
     urls = []
+    tile_bounds = (bounds.west, bounds.south, bounds.east, bounds.north)
     for item in features:
-        item_bbox = item.get("bbox")
-        # ONLY add the URL if the image physically touches this specific map tile
-        if item_bbox and boxes_intersect((bounds.west, bounds.south, bounds.east, bounds.north), item_bbox):
+        # ONLY add the URL if the scene's actual footprint touches this specific map tile
+        if item_intersects_bounds(tile_bounds, item):
             href = item["assets"].get("visual", {}).get("href")
             if href:
                 urls.append(href)
@@ -300,23 +339,22 @@ def get_sentinel_swir_chip(
         raise HTTPException(status_code=400, detail="size must be between 1 and 512")
     if res < 10.0 or res > 60.0:
         raise HTTPException(status_code=400, detail="res must be between 10 and 60 metres")
+    if max_cloud < 0 or max_cloud > 100:
+        raise HTTPException(status_code=400, detail="max_cloud must be between 0 and 100")
 
     center_lat = round(lat * 2) / 2
     center_lng = round(lon * 2) / 2
-    features = get_stac_features(center_lat, center_lng, z=12)
+    features = get_stac_features(center_lat, center_lng, z=12, max_cloud=max_cloud)
     bands = ("red", "nir", "swir16", "swir22")
 
-    target_item = None
+    candidates = []
     for item in features:
-        bbox = item.get("bbox")
         cloud_cover = item.get("properties", {}).get("eo:cloud_cover")
         if cloud_cover is not None and cloud_cover > max_cloud:
             continue
-        if bbox and boxes_intersect((lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01), bbox):
-            if all(b in item.get("assets", {}) for b in bands):
-                target_item = item
-                break
-    if not target_item:
+        if item_contains_point(lon, lat, item) and all(b in item.get("assets", {}) for b in bands):
+            candidates.append(item)
+    if not candidates:
         raise HTTPException(status_code=404, detail="No clear multi-band Sentinel-2 scene found")
 
     env_kwargs = {
@@ -328,42 +366,68 @@ def get_sentinel_swir_chip(
         "GDAL_INGESTED_BYTES_AT_OPEN": 32768,
     }
     half_m = (size * res) / 2.0
-    stack = []
-    with rasterio.Env(**env_kwargs):
-        prev_crs = None
-        x = y = None
-        for b in bands:
-            href = target_item["assets"][b]["href"]
-            with rasterio.open(href) as src:
-                if src.crs != prev_crs:
-                    tf = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
-                    raw_x, raw_y = tf.transform(lon, lat)
-                    # Snap to the 20m Sentinel-2 MGRS grid so native 10m/20m bands align on exact
-                    # integer pixel boundaries (zero unnecessary sub-pixel blur on native bands).
-                    x = round(raw_x / 20.0) * 20.0
-                    y = round(raw_y / 20.0) * 20.0
-                    prev_crs = src.crs
+    max_attempts = 6
+    selected_item = None
+    selected_stack = None
 
-                win = window_from_bounds(
-                    x - half_m, y - half_m, x + half_m, y + half_m, src.transform
-                )
-                src_res = abs(src.res[0])
-                resamp = Resampling.average if src_res < res else Resampling.bilinear
-                arr = src.read(
-                    1,
-                    window=win,
-                    out_shape=(size, size),
-                    resampling=resamp,
-                    boundless=True,
-                    fill_value=0,
-                ).astype(np.float32)
-                stack.append(arr)
+    with rasterio.Env(**env_kwargs):
+        for candidate in candidates[:max_attempts]:
+            try:
+                stack = []
+                prev_crs = None
+                x = y = None
+                valid_scene = True
+                for idx, b in enumerate(bands):
+                    href = candidate["assets"][b]["href"]
+                    with rasterio.open(href) as src:
+                        if src.crs != prev_crs:
+                            tf = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
+                            raw_x, raw_y = tf.transform(lon, lat)
+                            # Snap to the 20m Sentinel-2 MGRS grid so native 10m/20m bands align on exact
+                            # integer pixel boundaries (zero unnecessary sub-pixel blur on native bands).
+                            x = round(raw_x / 20.0) * 20.0
+                            y = round(raw_y / 20.0) * 20.0
+                            prev_crs = src.crs
+
+                        win = window_from_bounds(
+                            x - half_m, y - half_m, x + half_m, y + half_m, src.transform
+                        )
+                        src_res = abs(src.res[0])
+                        resamp = Resampling.average if src_res < res else Resampling.bilinear
+                        arr = src.read(
+                            1,
+                            window=win,
+                            out_shape=(size, size),
+                            resampling=resamp,
+                            boundless=True,
+                            fill_value=0,
+                        ).astype(np.float32)
+
+                    # Reject partial swath-edge / nodata-wedge scenes on band 0 before fetching remaining bands
+                    if idx == 0 and float(np.mean(arr > 0)) < 0.8:
+                        valid_scene = False
+                        break
+                    stack.append(arr)
+
+                if valid_scene and len(stack) == len(bands):
+                    selected_item = candidate
+                    selected_stack = stack
+                    break
+            except Exception as e:
+                logger.warning(f"Skipping Sentinel-2 candidate {candidate.get('id')}: {e}")
+                continue
+
+    if not selected_item or selected_stack is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No valid (non-nodata) multi-band Sentinel-2 scene found",
+        )
 
     buf = io.BytesIO()
     np.savez_compressed(
         buf,
-        chip=np.stack(stack, axis=0),
-        datetime=target_item.get("properties", {}).get("datetime", ""),
+        chip=np.stack(selected_stack, axis=0),
+        datetime=selected_item.get("properties", {}).get("datetime", ""),
         res_m=np.float32(res),
     )
     return Response(
