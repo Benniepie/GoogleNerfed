@@ -49,7 +49,8 @@ from rio_tiler.errors import TileOutsideBounds
 import io
 import numpy as np
 import rasterio
-from rasterio.windows import Window
+from rasterio.enums import Resampling
+from rasterio.windows import from_bounds as window_from_bounds
 from pyproj import Transformer
 import requests
 import asyncio
@@ -283,13 +284,22 @@ def get_latest_sentinel(z: int, x: int, y: int):
 
 
 @app.get("/api/sentinel-swir-chip")
-def get_sentinel_swir_chip(lat: float, lon: float, size: int = 64, max_cloud: int = 30):
+def get_sentinel_swir_chip(
+    lat: float,
+    lon: float,
+    size: int = 64,
+    max_cloud: int = 30,
+    res: float = 10.0,
+):
     """
-    Returns a 4-band float32 (red, nir, swir16, swir22) chip around (lat, lon)
-    as compressed .npz bytes, reusing stac_cache & custom GDAL. Cacheable by Nginx.
+    Returns a co-registered 4-band float32 (red, nir, swir16, swir22) chip around (lat, lon)
+    at a consistent ground sampling distance (`res` metres/pixel, default 10m) as compressed
+    .npz bytes, reusing stac_cache & custom GDAL. Cacheable by Nginx.
     """
     if size < 1 or size > 512:
         raise HTTPException(status_code=400, detail="size must be between 1 and 512")
+    if res < 10.0 or res > 60.0:
+        raise HTTPException(status_code=400, detail="res must be between 10 and 60 metres")
 
     center_lat = round(lat * 2) / 2
     center_lng = round(lon * 2) / 2
@@ -313,21 +323,37 @@ def get_sentinel_swir_chip(lat: float, lon: float, size: int = 64, max_cloud: in
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "GDAL_HTTP_MAX_RETRY": 3,
         "GDAL_HTTP_RETRY_DELAY": 1,
+        "GDAL_HTTP_TIMEOUT": 30,
         "VSI_CACHE": True,
         "GDAL_INGESTED_BYTES_AT_OPEN": 32768,
     }
+    half_m = (size * res) / 2.0
     stack = []
     with rasterio.Env(**env_kwargs):
+        prev_crs = None
+        x = y = None
         for b in bands:
             href = target_item["assets"][b]["href"]
             with rasterio.open(href) as src:
-                tf = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
-                x, y = tf.transform(lon, lat)
-                row, col = src.index(x, y)
-                half = size // 2
+                if src.crs != prev_crs:
+                    tf = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
+                    raw_x, raw_y = tf.transform(lon, lat)
+                    # Snap to the 20m Sentinel-2 MGRS grid so native 10m/20m bands align on exact
+                    # integer pixel boundaries (zero unnecessary sub-pixel blur on native bands).
+                    x = round(raw_x / 20.0) * 20.0
+                    y = round(raw_y / 20.0) * 20.0
+                    prev_crs = src.crs
+
+                win = window_from_bounds(
+                    x - half_m, y - half_m, x + half_m, y + half_m, src.transform
+                )
+                src_res = abs(src.res[0])
+                resamp = Resampling.average if src_res < res else Resampling.bilinear
                 arr = src.read(
                     1,
-                    window=Window(col - half, row - half, size, size),
+                    window=win,
+                    out_shape=(size, size),
+                    resampling=resamp,
                     boundless=True,
                     fill_value=0,
                 ).astype(np.float32)
@@ -338,11 +364,12 @@ def get_sentinel_swir_chip(lat: float, lon: float, size: int = 64, max_cloud: in
         buf,
         chip=np.stack(stack, axis=0),
         datetime=target_item.get("properties", {}).get("datetime", ""),
+        res_m=np.float32(res),
     )
     return Response(
         content=buf.getvalue(),
         media_type="application/octet-stream",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "public, max-age=43200"},
     )
 
 

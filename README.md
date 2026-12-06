@@ -114,6 +114,9 @@ Track updates to the map on Youtube: https://youtube.com/@atpgeo
 * `GET /api/radar-russia`: Serves latest geocoded Telegram radar alerts.
 * `GET /api/shadow-fleet/vessels`: Returns the latest tracked locations for the Shadow Fleet layer.
 * `GET /api/shadow-fleet/tracks`: Returns historic LineString paths for active tracked vessels.
+* `GET /api/sentinel-swir-chip`: Returns a co-registered 4-band float32 Sentinel-2 L2A chip (`red`, `nir`, `swir16`, `swir22`) around `(lat, lon)` as compressed `.npz` bytes (`chip` of shape `(4, size, size)`, `datetime`, and `res_m`).
+  * **Query Parameters:** `lat` (required), `lon` (required), `size` (optional, default `64`, range `1–512`), `max_cloud` (optional, default `30`), `res` (optional ground sampling distance in metres/pixel, default `10.0`, range `10–60`). All 4 bands are projected to an identical physical UTM ground footprint (`size * res` metres) snapped to the 20m MGRS grid, upsampling 20m SWIR bands via bilinear interpolation when `res=10` (or area-averaging 10m Red/NIR bands when `res=20`).
+  * **Nginx Caching Note (Query Parameter Order):** Because Nginx's `proxy_cache_key` uses literal `$args` (cached for 12 hours), callers **must** keep query parameters in a consistent canonical order — e.g. `?lat=51.66&lon=39.20&size=64` (or `?lat=...&lon=...&size=64&max_cloud=30&res=10`) — otherwise reordered parameters will miss the Nginx cache and trigger a fresh backend COG fetch.
 
 ## **🔮 Future Enhancements (Roadmap)**
 
